@@ -23,15 +23,18 @@ jobs:
           flutter-version: '3.19.0'
           channel: 'stable'
 
-      # توليد ملفات الأندرويد
       - name: Generate Android Folder
         run: flutter create . --project-name clash_elixir_tracker --platforms android
 
-      # السر هنا: تعديل الرقم من 19 إلى 21 أوتوماتيك
-      - name: Fix minSdkVersion
+      - name: Fix minSdkVersion and Add Permissions
         run: |
-          sed -i 's/minSdkVersion 19/minSdkVersion 21/g' android/app/build.gradle
-          sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle
+          # 1. تعديل نسخة الأندرويد لـ 26 (عشان مكتبة tflite)
+          sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 26/g' android/app/build.gradle
+          sed -i 's/minSdkVersion 19/minSdkVersion 26/g' android/app/build.gradle
+          sed -i 's/minSdkVersion 21/minSdkVersion 26/g' android/app/build.gradle
+          
+          # 2. حقن إذن الكاميرا جوه ملف الـ Manifest الجديد
+          sed -i '/<application/i \    <uses-permission android:name="android.permission.CAMERA" />' android/app/src/main/AndroidManifest.xml
 
       - name: Install dependencies
         run: flutter pub get

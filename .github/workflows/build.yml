@@ -23,9 +23,15 @@ jobs:
           flutter-version: '3.19.0'
           channel: 'stable'
 
-      # الأمر ده هو السر: بينشئ فولدر android اللي ناقص
+      # توليد ملفات الأندرويد
       - name: Generate Android Folder
         run: flutter create . --project-name clash_elixir_tracker --platforms android
+
+      # السر هنا: تعديل الرقم من 19 إلى 21 أوتوماتيك
+      - name: Fix minSdkVersion
+        run: |
+          sed -i 's/minSdkVersion 19/minSdkVersion 21/g' android/app/build.gradle
+          sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle
 
       - name: Install dependencies
         run: flutter pub get

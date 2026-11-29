@@ -69,8 +69,8 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Future<void> _runInference(CameraImage image) async {
     try {
-      // 1. تحويل الصورة لـ RGB
-      var img.Image? convertedImage;
+      // 1. تحويل الصورة
+      img.Image? convertedImage;
       if (image.format.group == ImageFormatGroup.yuv420) {
         convertedImage = _convertYUV420ToImage(image);
       } else if (image.format.group == ImageFormatGroup.bgra8888) {
@@ -79,17 +79,20 @@ class _CameraScreenState extends State<CameraScreen> {
 
       if (convertedImage == null) return;
 
-      // 2. تصغير الصورة لـ 320x320
-      var resizedImage = img.copyResize(convertedImage, width: 320, height: 320);
+      // 2. تصغير الصورة لـ 640x640 (حسب الموديل الجديد)
+      var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
       
-      // 3. تجهيز الانبوت (uint8 لأن الموديل int8)
-      var input = List.generate(1, (i) => List.generate(320, (j) => List.generate(320, (k) => 
+      // 3. تجهيز الانبوت
+      var input = List.generate(1, (i) => List.generate(640, (j) => List.generate(640, (k) => 
         [resizedImage.getPixel(j, k).r.toInt(), resizedImage.getPixel(j, k).g.toInt(), resizedImage.getPixel(j, k).b.toInt()]
       )));
 
-      // 4. تجهيز الاوتبوت
-      // YOLOv8 output shape is [1, 14, 8400] (4 box + 10 classes)
-      var output = List.filled(1 * 14 * 8400, 0.0).reshape([1, 14, 8400]);
+      // 4. تجهيز الاوتبوت ديناميكياً حسب الموديل
+      var outputShape = _interpreter!.getOutputTensor(0).shape;
+      var numChannels = outputShape[1];
+      var numAnchors = outputShape[2];
+      
+      var output = List.generate(1, (i) => List.generate(numChannels, (j) => List.filled(numAnchors, 0.0)));
 
       // 5. التشغيل
       _interpreter!.run(input, output);
@@ -98,25 +101,26 @@ class _CameraScreenState extends State<CameraScreen> {
       List<Rect> detectedBoxes = [];
       var outputData = output[0];
       
-      for (int i = 0; i < 8400; i++) {
-        // كل class له score، بناخد أعلى score
+      for (int i = 0; i < numAnchors; i++) {
         double maxScore = 0;
-        int maxClass = -1;
-        for (int c = 4; c < 14; c++) {
+        for (int c = 4; c < numChannels; c++) {
           double score = outputData[c][i];
           if (score > maxScore) {
             maxScore = score;
-            maxClass = c - 4;
           }
         }
 
-        if (maxScore > 0.5) { // Threshold
+        if (maxScore > 0.5) { // نسبة الثقة
           double x = outputData[0][i];
           double y = outputData[1][i];
           double w = outputData[2][i];
           double h = outputData[3][i];
           
-          // YOLO output is normalized [0,1]
+          // لو الإحداثيات بالبكسل نحولها لنسبة مئوية
+          if (x > 1.0 || y > 1.0) {
+             x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0;
+          }
+          
           detectedBoxes.add(Rect.fromLTWH(x - w/2, y - h/2, w, h));
         }
       }
@@ -185,7 +189,6 @@ class _CameraScreenState extends State<CameraScreen> {
     return Scaffold(
       body: Stack(
         children: [
-          // كود عشان الكاميرا تغطي الشاشة كلها
           SizedBox.expand(
             child: FittedBox(
               fit: BoxFit.cover,
@@ -196,7 +199,6 @@ class _CameraScreenState extends State<CameraScreen> {
               ),
             ),
           ),
-          // طبقة المربعات
           Positioned.fill(
             child: CustomPaint(
               painter: BoxPainter(_boxes),

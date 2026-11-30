@@ -38,7 +38,7 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _isDetecting = false;
   List<Rect> _boxes = [];
   String _debugInfo = "Loading...";
-  double _maxConfidence = 0.0; // متغير جديد عشان نعرض أعلى نسبة ثقة
+  double _maxConfidence = 0.0;
 
   @override
   void initState() {
@@ -65,9 +65,11 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       var inputShape = _interpreter!.getInputTensor(0).shape;
       var outputShape = _interpreter!.getOutputTensor(0).shape;
+      var inType = _interpreter!.getInputTensor(0).type;
+      var outType = _interpreter!.getOutputTensor(0).type;
       if (mounted) {
         setState(() {
-          _debugInfo = "In: $inputShape\nOut: $outputShape";
+          _debugInfo = "In: $inputShape ($inType)\nOut: $outputShape ($outType)";
         });
       }
     } catch (e) {
@@ -91,7 +93,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
       
-      // تجهيز الانبوت [1, 3, 640, 640]
+      // تجهيز الانبوت [1, 3, 640, 640] مع التطبيع (Normalization)
       var input = List.generate(
         1,
         (b) => List.generate(
@@ -106,9 +108,10 @@ class _CameraScreenState extends State<CameraScreen> {
       for (int y = 0; y < 640; y++) {
         for (int x = 0; x < 640; x++) {
           var pixel = resizedImage.getPixel(x, y);
-          input[0][0][y][x] = pixel.r.toDouble();
-          input[0][1][y][x] = pixel.g.toDouble();
-          input[0][2][y][x] = pixel.b.toDouble();
+          // السر هنا: القسمة على 255
+          input[0][0][y][x] = pixel.r / 255.0;
+          input[0][1][y][x] = pixel.g / 255.0;
+          input[0][2][y][x] = pixel.b / 255.0;
         }
       }
 
@@ -124,7 +127,7 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter!.run(input, output);
 
       List<Rect> detectedBoxes = [];
-      double currentMax = 0.0; // متغير لحساب أعلى نسبة في الفريم ده
+      double currentMax = 0.0;
       
       int numAnchors = outputShape[2];
       for (int i = 0; i < numAnchors; i++) {
@@ -133,10 +136,9 @@ class _CameraScreenState extends State<CameraScreen> {
              if (output[0][c][i] > maxScore) maxScore = output[0][c][i];
          }
          
-         // تحديث أعلى نسبة ثقة شفناها
          if (maxScore > currentMax) currentMax = maxScore;
 
-         // قللنا النسبة لـ 0.10 عشان يبقى حساس
+         // لو لسه في مشكلة ممكن ننزل دي لـ 0.05
          if (maxScore > 0.10) {
              double x = output[0][0][i];
              double y = output[0][1][i];
@@ -152,7 +154,7 @@ class _CameraScreenState extends State<CameraScreen> {
       if (mounted) {
         setState(() {
           _boxes = detectedBoxes;
-          _maxConfidence = currentMax; // نحدث الشاشة بأعلى نسبة
+          _maxConfidence = currentMax;
         });
       }
 
@@ -239,7 +241,7 @@ class _CameraScreenState extends State<CameraScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text('Boxes: ${_boxes.length}', style: const TextStyle(color: Colors.green, fontSize: 18, fontWeight: FontWeight.bold)),
-                  Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)), // بنعرض أعلى نسبة هنا
+                  Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)),
                   Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 12)),
                 ],
               ),

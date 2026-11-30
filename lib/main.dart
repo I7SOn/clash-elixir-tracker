@@ -1,322 +1,158 @@
-import 'dart:math';
 import 'dart:typed_data';
-import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
 
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  final cameras = await availableCameras();
-  runApp(MyApp(cameras: cameras));
+void main() {
+  runApp(const MyApp());
 }
 
 class MyApp extends StatelessWidget {
-  final List<CameraDescription> cameras;
-  const MyApp({super.key, required this.cameras});
+  const MyApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
+    return const MaterialApp(
       debugShowCheckedModeBanner: false,
-      home: CameraScreen(cameras: cameras),
+      home: HomeScreen(),
     );
   }
 }
 
-class CameraScreen extends StatefulWidget {
-  final List<CameraDescription> cameras;
-  const CameraScreen({super.key, required this.cameras});
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
 
   @override
-  State<CameraScreen> createState() => _CameraScreenState();
+  State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _CameraScreenState extends State<CameraScreen> {
-  late CameraController _controller;
+class _HomeScreenState extends State<HomeScreen> {
   Interpreter? _interpreter;
-  bool _isDetecting = false;
-  List<Rect> _boxes = [];
-  String _debugInfo = "Loading...";
-  String _errorMsg = "";
-  double _maxConfidence = 0.0;
-  int _frameCounter = 0;
-
-  // مصفوفات ثابتة بنخصصها مرة واحدة
-  late List<List<List<List<double>>>> _inputBuffer;
-  late List<List<List<double>>> _outputBuffer;
+  img.Image? _resultImage;
+  String _status = "جاري تحميل الموديل...";
+  String _boxes = "";
+  double _maxConf = 0.0;
 
   @override
   void initState() {
     super.initState();
-    _initCamera();
     _loadModel();
-  }
-
-  Future<void> _initCamera() async {
-    _controller = CameraController(widget.cameras[0], ResolutionPreset.medium);
-    await _controller.initialize();
-    if (mounted) setState(() {});
-
-    _controller.startImageStream((CameraImage image) {
-      _frameCounter++;
-      // نعالج كل 3 فريمات بس عشان منثقلش على المعالج
-      if (_frameCounter % 3 != 0) return;
-      if (_isDetecting || _interpreter == null) return;
-      _isDetecting = true;
-      _runInference(image);
-    });
   }
 
   Future<void> _loadModel() async {
     try {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
-      var inputShape = _interpreter!.getInputTensor(0).shape;
-      var outputShape = _interpreter!.getOutputTensor(0).shape;
-
-      // تخصيص المصفوفات مرة واحدة بس
-      _inputBuffer = List.generate(
-        1,
-        (_) => List.generate(
-          3,
-          (_) => List.generate(640, (_) => List.filled(640, 0.0)),
-        ),
-      );
-
-      _outputBuffer = List.generate(
-        1,
-        (_) => List.generate(
-          outputShape[1],
-          (_) => List.filled(outputShape[2], 0.0),
-        ),
-      );
-
-      if (mounted) {
-        setState(() {
-          _debugInfo = "In: $inputShape\nOut: $outputShape";
-        });
-      }
+      setState(() => _status = "الموديل جاهز ✅\nاختر صورة كلاش رويال");
     } catch (e) {
-      if (mounted) setState(() { _debugInfo = "Load Error: $e"; });
+      setState(() => _status = "خطأ: $e");
     }
   }
 
-  Future<void> _runInference(CameraImage image) async {
-    try {
-      img.Image? convertedImage = _convertCameraImage(image);
-      if (convertedImage == null) {
-        _isDetecting = false;
-        return;
-      }
+  Future<void> _pickAndDetect() async {
+    final picker = ImagePicker();
+    final XFile? file = await picker.pickImage(source: ImageSource.gallery);
+    if (file == null) return;
 
-      int sensorOrientation = widget.cameras[0].sensorOrientation;
-      if (sensorOrientation == 90) {
-        convertedImage = img.copyRotate(convertedImage, angle: 90);
-      } else if (sensorOrientation == 270) {
-        convertedImage = img.copyRotate(convertedImage, angle: 270);
-      }
+    setState(() => _status = "جاري المعالجة...");
 
-      var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
+    final bytes = await file.readAsBytes();
+    final original = img.decodeImage(bytes);
+    if (original == null) return;
 
-      // نعيد استخدام نفس المصفوفة
+    final resized = img.copyResize(original, width: 640, height: 640);
+
+    var input = List<double>.filled(1 * 3 * 640 * 640, 0.0);
+    int idx = 0;
+    for (int c = 0; c < 3; c++) {
       for (int y = 0; y < 640; y++) {
         for (int x = 0; x < 640; x++) {
-          var pixel = resizedImage.getPixel(x, y);
-          _inputBuffer[0][0][y][x] = pixel.r / 255.0;
-          _inputBuffer[0][1][y][x] = pixel.g / 255.0;
-          _inputBuffer[0][2][y][x] = pixel.b / 255.0;
+          final p = resized.getPixel(x, y);
+          if (c == 0) input[idx++] = p.r / 255.0;
+          if (c == 1) input[idx++] = p.g / 255.0;
+          if (c == 2) input[idx++] = p.b / 255.0;
         }
       }
-
-      _interpreter!.run(_inputBuffer, _outputBuffer);
-
-      List<Rect> detectedBoxes = [];
-      double currentMax = 0.0;
-      int numAnchors = _outputBuffer[0][0].length;
-      int numChannels = _outputBuffer[0].length;
-
-      for (int i = 0; i < numAnchors; i++) {
-        double maxScore = 0;
-        for (int c = 4; c < numChannels; c++) {
-          double score = _outputBuffer[0][c][i];
-          if (score > maxScore) maxScore = score;
-        }
-
-        if (maxScore > currentMax) currentMax = maxScore;
-
-        if (maxScore > 0.25) {
-          double x = _outputBuffer[0][0][i];
-          double y = _outputBuffer[0][1][i];
-          double w = _outputBuffer[0][2][i];
-          double h = _outputBuffer[0][3][i];
-
-          if (x > 1.0 || y > 1.0) {
-            x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0;
-          }
-          detectedBoxes.add(Rect.fromLTWH(x - w / 2, y - h / 2, w, h));
-        }
-      }
-
-      if (mounted) {
-        setState(() {
-          _boxes = detectedBoxes;
-          _maxConfidence = currentMax;
-          _errorMsg = "";
-        });
-      }
-
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _errorMsg = e.toString().length > 80 ? e.toString().substring(0, 80) : e.toString();
-        });
-      }
-    } finally {
-      _isDetecting = false;
     }
-  }
+    final inputBuf = input.reshape([1, 3, 640, 640]);
 
-  img.Image? _convertCameraImage(CameraImage image) {
-    try {
-      if (image.format.group == ImageFormatGroup.bgra8888) {
-        return img.Image.fromBytes(
-          width: image.width,
-          height: image.height,
-          bytes: image.planes[0].bytes.buffer,
-          order: img.ChannelOrder.bgra,
-        );
-      } else if (image.format.group == ImageFormatGroup.yuv420) {
-        final width = image.width;
-        final height = image.height;
-        final yPlane = image.planes[0];
-        final outImage = img.Image(width: width, height: height);
+    var outShape = _interpreter!.getOutputTensor(0).shape;
+    var output = List<double>.filled(
+      1 * outShape[1] * outShape[2], 0.0
+    ).reshape([1, outShape[1], outShape[2]]);
 
-        if (image.planes.length == 3) {
-          final uPlane = image.planes[1];
-          final vPlane = image.planes[2];
-          final yRowStride = yPlane.bytesPerRow;
-          final uvRowStride = uPlane.bytesPerRow;
-          final uvPixelStride = uPlane.bytesPerPixel ?? 1;
+    _interpreter!.run(inputBuf, output);
 
-          for (var h = 0; h < height; h++) {
-            for (var w = 0; w < width; w++) {
-              final uvIndex = (h ~/ 2) * uvRowStride + (w ~/ 2) * uvPixelStride;
-              final yIndex = h * yRowStride + w;
-              final y = yPlane.bytes[yIndex];
-              final u = uPlane.bytes[uvIndex] - 128;
-              final v = vPlane.bytes[uvIndex] - 128;
+    final drawImage = original.clone();
+    int count = 0;
+    double maxScore = 0.0;
+    final numAnchors = outShape[2];
+    final numChannels = outShape[1];
+    final scaleX = original.width / 640.0;
+    final scaleY = original.height / 640.0;
 
-              final r = (y + 1.402 * v).clamp(0, 255).toInt();
-              final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
-              final b = (y + 1.772 * u).clamp(0, 255).toInt();
-              outImage.setPixelRgb(w, h, r, g, b);
-            }
-          }
-        } else if (image.planes.length == 2) {
-          final uvPlane = image.planes[1];
-          final yRowStride = yPlane.bytesPerRow;
-          final uvRowStride = uvPlane.bytesPerRow;
-
-          for (var h = 0; h < height; h++) {
-            for (var w = 0; w < width; w++) {
-              final yIndex = h * yRowStride + w;
-              final uvIndex = (h ~/ 2) * uvRowStride + (w ~/ 2) * 2;
-              final y = yPlane.bytes[yIndex];
-              final v = uvPlane.bytes[uvIndex] - 128;
-              final u = uvPlane.bytes[uvIndex + 1] - 128;
-
-              final r = (y + 1.402 * v).clamp(0, 255).toInt();
-              final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
-              final b = (y + 1.772 * u).clamp(0, 255).toInt();
-              outImage.setPixelRgb(w, h, r, g, b);
-            }
-          }
-        }
-        return outImage;
+    for (int i = 0; i < numAnchors; i++) {
+      double best = 0;
+      for (int c = 4; c < numChannels; c++) {
+        if (output[0][c][i] > best) best = output[0][c][i];
       }
-    } catch (e) {
-      print("Convert error: $e");
-    }
-    return null;
-  }
+      if (best > maxScore) maxScore = best;
 
-  @override
-  void dispose() {
-    _controller.dispose();
-    _interpreter?.close();
-    super.dispose();
+      if (best > 0.25) {
+        double x = output[0][0][i];
+        double y = output[0][1][i];
+        double w = output[0][2][i];
+        double h = output[0][3][i];
+        if (x > 1.0) { x /= 640; y /= 640; w /= 640; h /= 640; }
+
+        int x1 = ((x - w / 2) * 640 * scaleX).round();
+        int y1 = ((y - h / 2) * 640 * scaleY).round();
+        int x2 = ((x + w / 2) * 640 * scaleX).round();
+        int y2 = ((y + h / 2) * 640 * scaleY).round();
+
+        img.drawRect(drawImage,
+            x1: x1, y1: y1, x2: x2, y2: y2,
+            color: img.ColorRgb8(255, 0, 0), thickness: 4);
+        count++;
+      }
+    }
+
+    setState(() {
+      _resultImage = drawImage;
+      _boxes = "عدد المربعات: $count";
+      _maxConf = maxScore;
+      _status = "خلصنا ✅";
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    if (!_controller.value.isInitialized) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    }
-
     return Scaffold(
-      body: Stack(
-        children: [
-          SizedBox.expand(
-            child: FittedBox(
-              fit: BoxFit.cover,
-              child: SizedBox(
-                width: _controller.value.previewSize!.height,
-                height: _controller.value.previewSize!.width,
-                child: CameraPreview(_controller),
+      appBar: AppBar(title: const Text('Elixir Tracker V3')),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          children: [
+            Text(_status, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16)),
+            const SizedBox(height: 10),
+            ElevatedButton.icon(
+              onPressed: _interpreter == null ? null : _pickAndDetect,
+              icon: const Icon(Icons.image),
+              label: const Text('اختر صورة'),
+            ),
+            const SizedBox(height: 10),
+            if (_boxes.isNotEmpty)
+              Text("$_boxes | Max Conf: ${_maxConf.toStringAsFixed(2)}",
+                  style: const TextStyle(fontSize: 16, color: Colors.green, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 10),
+            if (_resultImage != null)
+              Image.memory(
+                Uint8List.fromList(img.encodeJpg(_resultImage!)),
+                fit: BoxFit.contain,
               ),
-            ),
-          ),
-          Positioned.fill(
-            child: CustomPaint(
-              painter: BoxPainter(_boxes),
-            ),
-          ),
-          Positioned(
-            top: 50,
-            left: 10,
-            child: Container(
-              color: Colors.black54,
-              padding: const EdgeInsets.all(8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Boxes: ${_boxes.length}', style: const TextStyle(color: Colors.green, fontSize: 18, fontWeight: FontWeight.bold)),
-                  Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)),
-                  Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 10)),
-                  if (_errorMsg.isNotEmpty)
-                    Text('Err: $_errorMsg', style: const TextStyle(color: Colors.red, fontSize: 10)),
-                ],
-              ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
-}
-
-class BoxPainter extends CustomPainter {
-  final List<Rect> boxes;
-  BoxPainter(this.boxes);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = Colors.red
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.0;
-
-    for (var box in boxes) {
-      final rect = Rect.fromLTRB(
-        box.left * size.width,
-        box.top * size.height,
-        box.right * size.width,
-        box.bottom * size.height,
-      );
-      canvas.drawRect(rect, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(CustomPainter oldDelegate) => true;
 }

@@ -39,9 +39,7 @@ class _CameraScreenState extends State<CameraScreen> {
   List<Rect> _boxes = [];
   String _debugInfo = "Loading...";
   double _maxConfidence = 0.0;
-  
-  img.Image? _previewImage; // عشان نعرض اللي الموديل شايفه
-  int _frameCount = 0;
+  String _colorDebug = "";
 
   @override
   void initState() {
@@ -80,14 +78,12 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Future<void> _runInference(CameraImage image) async {
     try {
-      // 1. تحويل الصورة
       img.Image? convertedImage = _convertCameraImage(image);
       if (convertedImage == null) {
         _isDetecting = false;
         return;
       }
 
-      // 2. لف الصورة عشان تبقى طولية (عشان تطابق اتجاه اللعبة)
       int sensorOrientation = widget.cameras[0].sensorOrientation;
       if (sensorOrientation == 90) {
         convertedImage = img.copyRotate(convertedImage, angle: 90);
@@ -95,32 +91,36 @@ class _CameraScreenState extends State<CameraScreen> {
         convertedImage = img.copyRotate(convertedImage, angle: 270);
       }
 
-      // 3. تصغير الصورة لـ 640x640
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
 
-      // تحديث الصورة الصغيرة اللي بتظهر على الشاشة كل 10 فريمات (عشان الشاشة متعلقش)
-      _frameCount++;
-      if (_frameCount % 10 == 0 && mounted) {
-        setState(() {
-          _previewImage = img.copyResize(resizedImage, width: 100, height: 100);
-        });
-      }
-
-      // 4. الكتابة في ذاكرة الموديل
       var inputTensor = _interpreter!.getInputTensor(0);
       var inputBuffer = inputTensor.data.buffer.asFloat32List();
-      var bytes = resizedImage.getBytes(order: img.ChannelOrder.rgb);
+      
+      int pixelIndex = 0;
+      double totalR = 0, totalG = 0, totalB = 0;
+      
+      // استخدام BGR بدل RGB
+      for (int c = 0; c < 3; c++) {
+        for (int y = 0; y < 640; y++) {
+          for (int x = 0; x < 640; x++) {
+            var pixel = resizedImage.getPixel(x, y);
+            
+            // نجمع الألوان للمتوسط
+            if (c == 0) totalB += pixel.b;
+            if (c == 1) totalG += pixel.g;
+            if (c == 2) totalR += pixel.r;
 
-      for (int i = 0; i < 640 * 640; i++) {
-        inputBuffer[i] = bytes[i * 3] / 255.0; // R
-        inputBuffer[640 * 640 + i] = bytes[i * 3 + 1] / 255.0; // G
-        inputBuffer[2 * 640 * 640 + i] = bytes[i * 3 + 2] / 255.0; // B
+            // الترتيب B, G, R
+            if (c == 0) inputBuffer[pixelIndex++] = pixel.b / 255.0; // Blue
+            if (c == 1) inputBuffer[pixelIndex++] = pixel.g / 255.0; // Green
+            if (c == 2) inputBuffer[pixelIndex++] = pixel.r / 255.0; // Red
+          }
+        }
       }
 
-      // 5. التشغيل
+      // تشغيل الموديل
       _interpreter!.invoke();
 
-      // 6. قراءة النتائج
       var outputTensor = _interpreter!.getOutputTensor(0);
       var outputShape = outputTensor.shape;
       var outputBuffer = outputTensor.data.buffer.asFloat32List();
@@ -146,20 +146,21 @@ class _CameraScreenState extends State<CameraScreen> {
           double h = outputBuffer[3 * numAnchors + i];
 
           if (x > 1.0 || y > 1.0) {
-            x /= 640.0;
-            y /= 640.0;
-            w /= 640.0;
-            h /= 640.0;
+            x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0;
           }
-
           detectedBoxes.add(Rect.fromLTWH(x - w / 2, y - h / 2, w, h));
         }
       }
+
+      // حساب متوسط اللون لعرضه
+      int totalPixels = 640 * 640;
+      String colorText = "Avg C: (${(totalR/totalPixels).toInt()},${(totalG/totalPixels).toInt()},${(totalB/totalPixels).toInt()})";
 
       if (mounted) {
         setState(() {
           _boxes = detectedBoxes;
           _maxConfidence = currentMax;
+          _colorDebug = colorText;
         });
       }
 
@@ -276,26 +277,12 @@ class _CameraScreenState extends State<CameraScreen> {
                 children: [
                   Text('Boxes: ${_boxes.length}', style: const TextStyle(color: Colors.green, fontSize: 18, fontWeight: FontWeight.bold)),
                   Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)),
+                  Text(_colorDebug, style: const TextStyle(color: Colors.cyan, fontSize: 14)), // بنعرض متوسط اللون
                   Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 10)),
                 ],
               ),
             ),
           ),
-          // المربع الصغير اللي بيورينا الموديل شايف إيه
-          if (_previewImage != null)
-            Positioned(
-              top: 150,
-              left: 10,
-              child: Container(
-                width: 100,
-                height: 100,
-                decoration: BoxDecoration(border: Border.all(color: Colors.green, width: 2)),
-                child: Image.memory(
-                  Uint8List.fromList(img.encodeJpg(_previewImage!)),
-                  fit: BoxFit.cover,
-                ),
-              ),
-            ),
         ],
       ),
     );

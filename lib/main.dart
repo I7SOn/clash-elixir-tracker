@@ -64,11 +64,9 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       var inputShape = _interpreter!.getInputTensor(0).shape;
       var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var inputType = _interpreter!.getInputTensor(0).type;
-      var outputType = _interpreter!.getOutputTensor(0).type;
       if (mounted) {
         setState(() {
-          _debugInfo = "In: $inputShape ($inputType)\nOut: $outputShape ($outputType)";
+          _debugInfo = "In: $inputShape\nOut: $outputShape";
         });
       }
     } catch (e) {
@@ -94,9 +92,16 @@ class _CameraScreenState extends State<CameraScreen> {
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
       
       // تجهيز الانبوت بالشكل اللي الموديل مستنيه [1, 3, 640, 640]
-      var input = List.generate(1, (b) => List.generate(3, (c) => 
-        List.generate(640, (h) => List.filled(640, 0.0))
-      )));
+      var input = List.generate(
+        1,
+        (b) => List.generate(
+          3,
+          (c) => List.generate(
+            640,
+            (h) => List.filled(640, 0.0),
+          ),
+        ),
+      );
 
       for (int y = 0; y < 640; y++) {
         for (int x = 0; x < 640; x++) {
@@ -109,10 +114,13 @@ class _CameraScreenState extends State<CameraScreen> {
 
       // تجهيز الاوتبوت
       var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var output = List.generate(outputShape[0], (i) => 
-        List.generate(outputShape[1], (j) => 
-          List.filled(outputShape[2], 0.0)
-      ));
+      var output = List.generate(
+        outputShape[0], 
+        (i) => List.generate(
+          outputShape[1], 
+          (j) => List.filled(outputShape[2], 0.0)
+        )
+      );
 
       _interpreter!.run(input, output);
 

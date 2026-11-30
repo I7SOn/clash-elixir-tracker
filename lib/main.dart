@@ -93,23 +93,21 @@ class _CameraScreenState extends State<CameraScreen> {
 
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
       
-      // استخدام Float32List عشان السرعة والدقة
+      // تجهيز الانبوت بالشكل [1, 3, 640, 640] بالترتيب الصح RGB
       var input = Float32List(1 * 3 * 640 * 640);
       int pixelIndex = 0;
       
-      // ترتيب NCHW (Channel, Height, Width)
       for (int c = 0; c < 3; c++) {
         for (int y = 0; y < 640; y++) {
           for (int x = 0; x < 640; x++) {
             var pixel = resizedImage.getPixel(x, y);
-            if (c == 0) input[pixelIndex++] = pixel.b / 255.0; // Blue
+            if (c == 0) input[pixelIndex++] = pixel.r / 255.0; // Red
             if (c == 1) input[pixelIndex++] = pixel.g / 255.0; // Green
-            if (c == 2) input[pixelIndex++] = pixel.r / 255.0; // Red
+            if (c == 2) input[pixelIndex++] = pixel.b / 255.0; // Blue
           }
         }
       }
 
-      // نعيد تشكيل المصفوفة للشكل اللي الموديل مستنيه
       var inputBuffer = input.reshape([1, 3, 640, 640]);
 
       var outputShape = _interpreter!.getOutputTensor(0).shape;
@@ -129,7 +127,7 @@ class _CameraScreenState extends State<CameraScreen> {
          
          if (maxScore > currentMax) currentMax = maxScore;
 
-         if (maxScore > 0.10) {
+         if (maxScore > 0.15) {
              double x = output[0][0][i];
              double y = output[0][1][i];
              double w = output[0][2][i];
@@ -155,26 +153,39 @@ class _CameraScreenState extends State<CameraScreen> {
     }
   }
 
+  // التحويل الصح من YUV لـ RGB مع مراعاة أبعاد الكاميرا
   img.Image _convertYUV420ToImage(CameraImage cameraImage) {
     final width = cameraImage.width;
     final height = cameraImage.height;
-    final uvRowStride = cameraImage.planes[1].bytesPerRow;
-    final uvPixelStride = cameraImage.planes[1].bytesPerPixel ?? 1;
+    
+    final yPlane = cameraImage.planes[0];
+    final uPlane = cameraImage.planes[1];
+    final vPlane = cameraImage.planes[2];
+
+    final yRowStride = yPlane.bytesPerRow;
+    final yPixelStride = yPlane.bytesPerPixel ?? 1;
+    final uvRowStride = uPlane.bytesPerRow;
+    final uvPixelStride = uPlane.bytesPerPixel ?? 1;
+
     final image = img.Image(width: width, height: height);
-    final yPlane = cameraImage.planes[0].bytes;
-    final uPlane = cameraImage.planes[1].bytes;
-    final vPlane = cameraImage.planes[2].bytes;
 
     for (var h = 0; h < height; h++) {
       for (var w = 0; w < width; w++) {
-        final uvIndex = h * uvRowStride + w * uvPixelStride;
-        final yIndex = h * cameraImage.planes[0].bytesPerRow + w;
-        final y = yPlane[yIndex];
-        final u = uPlane[uvIndex];
-        final v = vPlane[uvIndex];
-        final r = (y + 1.402 * (v - 128)).clamp(0, 255).toInt();
-        final g = (y - 0.344136 * (u - 128) - 0.714136 * (v - 128)).clamp(0, 255).toInt();
-        final b = (y + 1.772 * (u - 128)).clamp(0, 255).toInt();
+        final yIndex = h * yRowStride + w * yPixelStride;
+        
+        // السر هنا: الـ U والـ V بتبقى نص الدقة، عشان كده بنقسم على 2
+        final uvRow = h ~/ 2;
+        final uvCol = w ~/ 2;
+        final uvIndex = uvRow * uvRowStride + uvCol * uvPixelStride;
+
+        final y = yPlane.bytes[yIndex];
+        final u = uPlane.bytes[uvIndex] - 128;
+        final v = vPlane.bytes[uvIndex] - 128;
+
+        final r = (y + 1.402 * v).clamp(0, 255).toInt();
+        final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
+        final b = (y + 1.772 * u).clamp(0, 255).toInt();
+        
         image.setPixelRgb(w, h, r, g, b);
       }
     }

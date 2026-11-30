@@ -39,6 +39,9 @@ class _CameraScreenState extends State<CameraScreen> {
   List<Rect> _boxes = [];
   String _debugInfo = "Loading...";
   double _maxConfidence = 0.0;
+  
+  img.Image? _previewImage; // عشان نعرض اللي الموديل شايفه
+  int _frameCount = 0;
 
   @override
   void initState() {
@@ -65,11 +68,9 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       var inputShape = _interpreter!.getInputTensor(0).shape;
       var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var inType = _interpreter!.getInputTensor(0).type;
-      var outType = _interpreter!.getOutputTensor(0).type;
       if (mounted) {
         setState(() {
-          _debugInfo = "In: $inputShape ($inType)\nOut: $outputShape ($outType)";
+          _debugInfo = "In: $inputShape\nOut: $outputShape";
         });
       }
     } catch (e) {
@@ -79,80 +80,79 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Future<void> _runInference(CameraImage image) async {
     try {
-      // 1. تحويل الكاميرا لصورة
+      // 1. تحويل الصورة
       img.Image? convertedImage = _convertCameraImage(image);
       if (convertedImage == null) {
         _isDetecting = false;
         return;
       }
 
-      // 2. تصغير الصورة لـ 640x640
-      var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
-
-      // 3. كتابة البيانات مباشرة في ذاكرة الموديل (أسرع طريقة ومن غير Crash)
-      var inputTensor = _interpreter!.getInputTensor(0);
-      var inputType = inputTensor.type;
-      
-      if (inputType == TensorType.float32) {
-        var inputBuffer = inputTensor.data.buffer.asFloat32List();
-        var bytes = resizedImage.getBytes(order: img.ChannelOrder.rgb);
-        
-        for (int i = 0; i < 640 * 640; i++) {
-          inputBuffer[i] = bytes[i * 3] / 255.0; // R
-          inputBuffer[640 * 640 + i] = bytes[i * 3 + 1] / 255.0; // G
-          inputBuffer[2 * 640 * 640 + i] = bytes[i * 3 + 2] / 255.0; // B
-        }
-      } else if (inputType == TensorType.uint8) {
-        var inputBuffer = inputTensor.data.buffer.asUint8List();
-        var bytes = resizedImage.getBytes(order: img.ChannelOrder.rgb);
-        
-        for (int i = 0; i < 640 * 640; i++) {
-          inputBuffer[i] = bytes[i * 3]; // R
-          inputBuffer[640 * 640 + i] = bytes[i * 3 + 1]; // G
-          inputBuffer[2 * 640 * 640 + i] = bytes[i * 3 + 2]; // B
-        }
+      // 2. لف الصورة عشان تبقى طولية (عشان تطابق اتجاه اللعبة)
+      int sensorOrientation = widget.cameras[0].sensorOrientation;
+      if (sensorOrientation == 90) {
+        convertedImage = img.copyRotate(convertedImage, angle: 90);
+      } else if (sensorOrientation == 270) {
+        convertedImage = img.copyRotate(convertedImage, angle: 270);
       }
 
-      // 4. تشغيل الموديل
+      // 3. تصغير الصورة لـ 640x640
+      var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
+
+      // تحديث الصورة الصغيرة اللي بتظهر على الشاشة كل 10 فريمات (عشان الشاشة متعلقش)
+      _frameCount++;
+      if (_frameCount % 10 == 0 && mounted) {
+        setState(() {
+          _previewImage = img.copyResize(resizedImage, width: 100, height: 100);
+        });
+      }
+
+      // 4. الكتابة في ذاكرة الموديل
+      var inputTensor = _interpreter!.getInputTensor(0);
+      var inputBuffer = inputTensor.data.buffer.asFloat32List();
+      var bytes = resizedImage.getBytes(order: img.ChannelOrder.rgb);
+
+      for (int i = 0; i < 640 * 640; i++) {
+        inputBuffer[i] = bytes[i * 3] / 255.0; // R
+        inputBuffer[640 * 640 + i] = bytes[i * 3 + 1] / 255.0; // G
+        inputBuffer[2 * 640 * 640 + i] = bytes[i * 3 + 2] / 255.0; // B
+      }
+
+      // 5. التشغيل
       _interpreter!.invoke();
 
-      // 5. قراءة النتائج مباشرة من الذاكرة
+      // 6. قراءة النتائج
       var outputTensor = _interpreter!.getOutputTensor(0);
       var outputShape = outputTensor.shape;
-      var outputType = outputTensor.type;
+      var outputBuffer = outputTensor.data.buffer.asFloat32List();
       
       List<Rect> detectedBoxes = [];
       double currentMax = 0.0;
       int numAnchors = outputShape[2];
       int numChannels = outputShape[1];
 
-      if (outputType == TensorType.float32) {
-        var outputBuffer = outputTensor.data.buffer.asFloat32List();
-        
-        for (int i = 0; i < numAnchors; i++) {
-          double maxScore = 0;
-          for (int c = 4; c < numChannels; c++) {
-            double score = outputBuffer[c * numAnchors + i];
-            if (score > maxScore) maxScore = score;
+      for (int i = 0; i < numAnchors; i++) {
+        double maxScore = 0;
+        for (int c = 4; c < numChannels; c++) {
+          double score = outputBuffer[c * numAnchors + i];
+          if (score > maxScore) maxScore = score;
+        }
+
+        if (maxScore > currentMax) currentMax = maxScore;
+
+        if (maxScore > 0.15) {
+          double x = outputBuffer[0 * numAnchors + i];
+          double y = outputBuffer[1 * numAnchors + i];
+          double w = outputBuffer[2 * numAnchors + i];
+          double h = outputBuffer[3 * numAnchors + i];
+
+          if (x > 1.0 || y > 1.0) {
+            x /= 640.0;
+            y /= 640.0;
+            w /= 640.0;
+            h /= 640.0;
           }
 
-          if (maxScore > currentMax) currentMax = maxScore;
-
-          if (maxScore > 0.15) {
-            double x = outputBuffer[0 * numAnchors + i];
-            double y = outputBuffer[1 * numAnchors + i];
-            double w = outputBuffer[2 * numAnchors + i];
-            double h = outputBuffer[3 * numAnchors + i];
-
-            if (x > 1.0 || y > 1.0) {
-              x /= 640.0;
-              y /= 640.0;
-              w /= 640.0;
-              h /= 640.0;
-            }
-
-            detectedBoxes.add(Rect.fromLTWH(x - w / 2, y - h / 2, w, h));
-          }
+          detectedBoxes.add(Rect.fromLTWH(x - w / 2, y - h / 2, w, h));
         }
       }
 
@@ -170,7 +170,6 @@ class _CameraScreenState extends State<CameraScreen> {
     }
   }
 
-  // دالة تحويل آمنة تدعم كل أنواع الكاميرات
   img.Image? _convertCameraImage(CameraImage image) {
     try {
       if (image.format.group == ImageFormatGroup.bgra8888) {
@@ -277,11 +276,26 @@ class _CameraScreenState extends State<CameraScreen> {
                 children: [
                   Text('Boxes: ${_boxes.length}', style: const TextStyle(color: Colors.green, fontSize: 18, fontWeight: FontWeight.bold)),
                   Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)),
-                  Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 12)),
+                  Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 10)),
                 ],
               ),
             ),
           ),
+          // المربع الصغير اللي بيورينا الموديل شايف إيه
+          if (_previewImage != null)
+            Positioned(
+              top: 150,
+              left: 10,
+              child: Container(
+                width: 100,
+                height: 100,
+                decoration: BoxDecoration(border: Border.all(color: Colors.green, width: 2)),
+                child: Image.memory(
+                  Uint8List.fromList(img.encodeJpg(_previewImage!)),
+                  fit: BoxFit.cover,
+                ),
+              ),
+            ),
         ],
       ),
     );

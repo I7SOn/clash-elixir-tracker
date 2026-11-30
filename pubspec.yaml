@@ -1,5 +1,5 @@
 name: clash_elixir_tracker
-description: A Clash Royale Elixir Tracker using YOLOv8.
+description: A Clash Royale Elixir Tracker.
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -9,10 +9,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  camera: ^0.10.5
   tflite_flutter: ^0.10.4
   image: ^4.1.3
-  permission_handler: ^11.3.0
   image_picker: ^1.1.2
 
 dev_dependencies:

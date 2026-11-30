@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Setup Java
         uses: actions/setup-java@v3
         with:
@@ -28,12 +28,9 @@ jobs:
 
       - name: Fix minSdkVersion and Add Permissions
         run: |
-          # 1. تعديل نسخة الأندرويد لـ 26 (عشان مكتبة tflite)
           sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 26/g' android/app/build.gradle
           sed -i 's/minSdkVersion 19/minSdkVersion 26/g' android/app/build.gradle
           sed -i 's/minSdkVersion 21/minSdkVersion 26/g' android/app/build.gradle
-          
-          # 2. حقن إذن الكاميرا جوه ملف الـ Manifest الجديد
           sed -i '/<application/i \    <uses-permission android:name="android.permission.CAMERA" />' android/app/src/main/AndroidManifest.xml
 
       - name: Install dependencies

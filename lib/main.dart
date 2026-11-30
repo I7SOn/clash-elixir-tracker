@@ -64,9 +64,11 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       var inputShape = _interpreter!.getInputTensor(0).shape;
       var outputShape = _interpreter!.getOutputTensor(0).shape;
+      var inputType = _interpreter!.getInputTensor(0).type;
+      var outputType = _interpreter!.getOutputTensor(0).type;
       if (mounted) {
         setState(() {
-          _debugInfo = "In: $inputShape\nOut: $outputShape";
+          _debugInfo = "In: $inputShape ($inputType)\nOut: $outputShape ($outputType)";
         });
       }
     } catch (e) {
@@ -91,12 +93,21 @@ class _CameraScreenState extends State<CameraScreen> {
       // تصغير الصورة لـ 640x640
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
       
-      // تجهيز الانبوت (NHWC)
-      var input = List.generate(1, (i) => List.generate(640, (j) => List.generate(640, (k) => 
-        [resizedImage.getPixel(j, k).r.toInt(), resizedImage.getPixel(j, k).g.toInt(), resizedImage.getPixel(j, k).b.toInt()]
+      // تجهيز الانبوت بالشكل اللي الموديل مستنيه [1, 3, 640, 640]
+      var input = List.generate(1, (b) => List.generate(3, (c) => 
+        List.generate(640, (h) => List.filled(640, 0.0))
       )));
 
-      // تجهيز الاوتبوت ديناميكياً
+      for (int y = 0; y < 640; y++) {
+        for (int x = 0; x < 640; x++) {
+          var pixel = resizedImage.getPixel(x, y);
+          input[0][0][y][x] = pixel.r.toDouble();
+          input[0][1][y][x] = pixel.g.toDouble();
+          input[0][2][y][x] = pixel.b.toDouble();
+        }
+      }
+
+      // تجهيز الاوتبوت
       var outputShape = _interpreter!.getOutputTensor(0).shape;
       var output = List.generate(outputShape[0], (i) => 
         List.generate(outputShape[1], (j) => 
@@ -107,45 +118,23 @@ class _CameraScreenState extends State<CameraScreen> {
 
       List<Rect> detectedBoxes = [];
       
-      // دعم شكلين للمخرجات:
-      // 1. YOLOv8: [1, 4+classes, 8400]
-      // 2. YOLO26 End-to-End: [1, 300, 6] (x1, y1, x2, y2, conf, class)
-      
-      if (outputShape[2] == 6 || (outputShape[1] == 300 && outputShape[2] == 6)) {
-         // YOLO26 Format
-         for (int i = 0; i < outputShape[1]; i++) {
-             double conf = output[0][i][4];
-             if (conf > 0.25) {
-                 double x1 = output[0][i][0];
-                 double y1 = output[0][i][1];
-                 double x2 = output[0][i][2];
-                 double y2 = output[0][i][3];
-                 
-                 // لو النتيجة بالبكسل نحولها لنسبة
-                 if (x1 > 1.0 || y1 > 1.0) {
-                    x1 /= 640.0; y1 /= 640.0; x2 /= 640.0; y2 /= 640.0;
-                 }
-                 
-                 detectedBoxes.add(Rect.fromLTRB(x1, y1, x2, y2));
-             }
+      // قراءة المخرجات [1, 137, 8400]
+      int numAnchors = outputShape[2];
+      for (int i = 0; i < numAnchors; i++) {
+         double maxScore = 0;
+         for (int c = 4; c < outputShape[1]; c++) {
+             if (output[0][c][i] > maxScore) maxScore = output[0][c][i];
          }
-      } else {
-         // YOLOv8 Format
-         int numAnchors = outputShape[2];
-         int numClasses = outputShape[1] - 4;
-         for (int i = 0; i < numAnchors; i++) {
-             double maxScore = 0;
-             for (int c = 4; c < outputShape[1]; c++) {
-                 if (output[0][c][i] > maxScore) maxScore = output[0][c][i];
-             }
-             if (maxScore > 0.25) {
-                 double x = output[0][0][i];
-                 double y = output[0][1][i];
-                 double w = output[0][2][i];
-                 double h = output[0][3][i];
-                 if (x > 1.0 || y > 1.0) { x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0; }
-                 detectedBoxes.add(Rect.fromLTWH(x - w/2, y - h/2, w, h));
-             }
+         if (maxScore > 0.25) {
+             double x = output[0][0][i];
+             double y = output[0][1][i];
+             double w = output[0][2][i];
+             double h = output[0][3][i];
+             
+             // لو الإحداثيات بالبكسل نحولها لنسبة مئوية
+             if (x > 1.0 || y > 1.0) { x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0; }
+             
+             detectedBoxes.add(Rect.fromLTWH(x - w/2, y - h/2, w, h));
          }
       }
 
@@ -229,7 +218,7 @@ class _CameraScreenState extends State<CameraScreen> {
             ),
           ),
           Positioned(
-            top: 50, // نقلنا النص لفوق عشان يبان
+            top: 50,
             left: 10,
             child: Container(
               color: Colors.black54,

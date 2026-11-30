@@ -37,7 +37,7 @@ class _CameraScreenState extends State<CameraScreen> {
   Interpreter? _interpreter;
   bool _isDetecting = false;
   List<Rect> _boxes = [];
-  String _debugInfo = "Loading Model...";
+  String _debugInfo = "Loading...";
   double _maxConfidence = 0.0;
 
   @override
@@ -65,9 +65,11 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       var inputShape = _interpreter!.getInputTensor(0).shape;
       var outputShape = _interpreter!.getOutputTensor(0).shape;
+      var inType = _interpreter!.getInputTensor(0).type;
+      var outType = _interpreter!.getOutputTensor(0).type;
       if (mounted) {
         setState(() {
-          _debugInfo = "In: $inputShape\nOut: $outputShape";
+          _debugInfo = "In: $inputShape ($inType)\nOut: $outputShape ($outType)";
         });
       }
     } catch (e) {
@@ -86,55 +88,72 @@ class _CameraScreenState extends State<CameraScreen> {
 
       // 2. تصغير الصورة لـ 640x640
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
+
+      // 3. كتابة البيانات مباشرة في ذاكرة الموديل (أسرع طريقة ومن غير Crash)
+      var inputTensor = _interpreter!.getInputTensor(0);
+      var inputType = inputTensor.type;
       
-      // 3. تجهيز المصفوفة (بلوك واحد كبير في الذاكرة - أسرع بـ 100 مرة)
-      var input = Float32List(1 * 3 * 640 * 640);
-      int pixelIndex = 0;
-      
-      // ترتيب الألوان NCHW (Channel, Height, Width) زي ما الموديل محتاج
-      for (int c = 0; c < 3; c++) {
-        for (int y = 0; y < 640; y++) {
-          for (int x = 0; x < 640; x++) {
-            var pixel = resizedImage.getPixel(x, y);
-            if (c == 0) input[pixelIndex++] = pixel.r / 255.0; // R
-            if (c == 1) input[pixelIndex++] = pixel.g / 255.0; // G
-            if (c == 2) input[pixelIndex++] = pixel.b / 255.0; // B
-          }
+      if (inputType == TensorType.float32) {
+        var inputBuffer = inputTensor.data.buffer.asFloat32List();
+        var bytes = resizedImage.getBytes(order: img.ChannelOrder.rgb);
+        
+        for (int i = 0; i < 640 * 640; i++) {
+          inputBuffer[i] = bytes[i * 3] / 255.0; // R
+          inputBuffer[640 * 640 + i] = bytes[i * 3 + 1] / 255.0; // G
+          inputBuffer[2 * 640 * 640 + i] = bytes[i * 3 + 2] / 255.0; // B
+        }
+      } else if (inputType == TensorType.uint8) {
+        var inputBuffer = inputTensor.data.buffer.asUint8List();
+        var bytes = resizedImage.getBytes(order: img.ChannelOrder.rgb);
+        
+        for (int i = 0; i < 640 * 640; i++) {
+          inputBuffer[i] = bytes[i * 3]; // R
+          inputBuffer[640 * 640 + i] = bytes[i * 3 + 1]; // G
+          inputBuffer[2 * 640 * 640 + i] = bytes[i * 3 + 2]; // B
         }
       }
 
-      // نعيد تشكيل البلوك الواحد للشكل اللي الموديل مستنيه
-      var inputBuffer = input.reshape([1, 3, 640, 640]);
+      // 4. تشغيل الموديل
+      _interpreter!.invoke();
 
-      // 4. تجهيز المخرجات (بلوك واحد كبير برضه)
-      var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var output = List.filled(1 * outputShape[1] * outputShape[2], 0.0).reshape([1, outputShape[1], outputShape[2]]);
-
-      // 5. التشغيل
-      _interpreter!.run(inputBuffer, output);
-
-      // 6. قراءة النتائج
+      // 5. قراءة النتائج مباشرة من الذاكرة
+      var outputTensor = _interpreter!.getOutputTensor(0);
+      var outputShape = outputTensor.shape;
+      var outputType = outputTensor.type;
+      
       List<Rect> detectedBoxes = [];
       double currentMax = 0.0;
       int numAnchors = outputShape[2];
-      
-      for (int i = 0; i < numAnchors; i++) {
-         double maxScore = 0;
-         for (int c = 4; c < outputShape[1]; c++) {
-             if (output[0][c][i] > maxScore) maxScore = output[0][c][i];
-         }
-         
-         if (maxScore > currentMax) currentMax = maxScore;
+      int numChannels = outputShape[1];
 
-         if (maxScore > 0.15) {
-             double x = output[0][0][i];
-             double y = output[0][1][i];
-             double w = output[0][2][i];
-             double h = output[0][3][i];
-             
-             if (x > 1.0 || y > 1.0) { x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0; }
-             detectedBoxes.add(Rect.fromLTWH(x - w/2, y - h/2, w, h));
-         }
+      if (outputType == TensorType.float32) {
+        var outputBuffer = outputTensor.data.buffer.asFloat32List();
+        
+        for (int i = 0; i < numAnchors; i++) {
+          double maxScore = 0;
+          for (int c = 4; c < numChannels; c++) {
+            double score = outputBuffer[c * numAnchors + i];
+            if (score > maxScore) maxScore = score;
+          }
+
+          if (maxScore > currentMax) currentMax = maxScore;
+
+          if (maxScore > 0.15) {
+            double x = outputBuffer[0 * numAnchors + i];
+            double y = outputBuffer[1 * numAnchors + i];
+            double w = outputBuffer[2 * numAnchors + i];
+            double h = outputBuffer[3 * numAnchors + i];
+
+            if (x > 1.0 || y > 1.0) {
+              x /= 640.0;
+              y /= 640.0;
+              w /= 640.0;
+              h /= 640.0;
+            }
+
+            detectedBoxes.add(Rect.fromLTWH(x - w / 2, y - h / 2, w, h));
+          }
+        }
       }
 
       if (mounted) {

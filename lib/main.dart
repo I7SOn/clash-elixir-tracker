@@ -93,38 +93,29 @@ class _CameraScreenState extends State<CameraScreen> {
 
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
       
-      // تجهيز الانبوت [1, 3, 640, 640] مع التطبيع (Normalization)
-      var input = List.generate(
-        1,
-        (b) => List.generate(
-          3,
-          (c) => List.generate(
-            640,
-            (h) => List.filled(640, 0.0),
-          ),
-        ),
-      );
-
-      for (int y = 0; y < 640; y++) {
-        for (int x = 0; x < 640; x++) {
-          var pixel = resizedImage.getPixel(x, y);
-          // السر هنا: القسمة على 255
-          input[0][0][y][x] = pixel.r / 255.0;
-          input[0][1][y][x] = pixel.g / 255.0;
-          input[0][2][y][x] = pixel.b / 255.0;
+      // استخدام Float32List عشان السرعة والدقة
+      var input = Float32List(1 * 3 * 640 * 640);
+      int pixelIndex = 0;
+      
+      // ترتيب NCHW (Channel, Height, Width)
+      for (int c = 0; c < 3; c++) {
+        for (int y = 0; y < 640; y++) {
+          for (int x = 0; x < 640; x++) {
+            var pixel = resizedImage.getPixel(x, y);
+            if (c == 0) input[pixelIndex++] = pixel.b / 255.0; // Blue
+            if (c == 1) input[pixelIndex++] = pixel.g / 255.0; // Green
+            if (c == 2) input[pixelIndex++] = pixel.r / 255.0; // Red
+          }
         }
       }
 
-      var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var output = List.generate(
-        outputShape[0], 
-        (i) => List.generate(
-          outputShape[1], 
-          (j) => List.filled(outputShape[2], 0.0)
-        )
-      );
+      // نعيد تشكيل المصفوفة للشكل اللي الموديل مستنيه
+      var inputBuffer = input.reshape([1, 3, 640, 640]);
 
-      _interpreter!.run(input, output);
+      var outputShape = _interpreter!.getOutputTensor(0).shape;
+      var output = List.filled(1 * 137 * 8400, 0.0).reshape([1, 137, 8400]);
+
+      _interpreter!.run(inputBuffer, output);
 
       List<Rect> detectedBoxes = [];
       double currentMax = 0.0;
@@ -138,7 +129,6 @@ class _CameraScreenState extends State<CameraScreen> {
          
          if (maxScore > currentMax) currentMax = maxScore;
 
-         // لو لسه في مشكلة ممكن ننزل دي لـ 0.05
          if (maxScore > 0.10) {
              double x = output[0][0][i];
              double y = output[0][1][i];

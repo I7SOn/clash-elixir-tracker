@@ -1,8 +1,5 @@
-import 'dart:math';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
-import 'package:image/image.dart' as img;
-import 'package:tflite_flutter/tflite_flutter.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -33,198 +30,22 @@ class CameraScreen extends StatefulWidget {
 
 class _CameraScreenState extends State<CameraScreen> {
   late CameraController _controller;
-  Interpreter? _interpreter;
-  bool _isDetecting = false;
-  List<Rect> _boxes = [];
-  String _debugInfo = "Loading...";
-  double _maxConfidence = 0.0;
 
   @override
   void initState() {
     super.initState();
     _initCamera();
-    _loadModel();
   }
 
   Future<void> _initCamera() async {
     _controller = CameraController(widget.cameras[0], ResolutionPreset.medium);
     await _controller.initialize();
     if (mounted) setState(() {});
-    
-    _controller.startImageStream((CameraImage image) {
-      if (!_isDetecting && _interpreter != null) {
-        _isDetecting = true;
-        _runInference(image);
-      }
-    });
-  }
-
-  Future<void> _loadModel() async {
-    try {
-      _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
-      var inputShape = _interpreter!.getInputTensor(0).shape;
-      var outputShape = _interpreter!.getOutputTensor(0).shape;
-      if (mounted) {
-        setState(() {
-          _debugInfo = "In: $inputShape\nOut: $outputShape";
-        });
-      }
-    } catch (e) {
-      if (mounted) setState(() { _debugInfo = "Load Error: $e"; });
-    }
-  }
-
-  Future<void> _runInference(CameraImage image) async {
-    try {
-      // 1. تحويل الكاميرا لصورة
-      img.Image? convertedImage = _convertCameraImage(image);
-      if (convertedImage == null) {
-        _isDetecting = false;
-        return;
-      }
-
-      // 2. تصغير الصورة لـ 640x640
-      var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
-      
-      // 3. تجهيز المصفوفة (باستخدام List عادي آمن للمكتبة)
-      var input = List.generate(
-        1,
-        (i) => List.generate(
-          3,
-          (j) => List.generate(
-            640,
-            (k) => List.filled(640, 0.0),
-          ),
-        ),
-      );
-
-      for (int y = 0; y < 640; y++) {
-        for (int x = 0; x < 640; x++) {
-          var pixel = resizedImage.getPixel(x, y);
-          input[0][0][y][x] = pixel.r / 255.0; // R
-          input[0][1][y][x] = pixel.g / 255.0; // G
-          input[0][2][y][x] = pixel.b / 255.0; // B
-        }
-      }
-
-      // 4. تجهيز المخرجات
-      var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var output = List.filled(1 * outputShape[1] * outputShape[2], 0.0).reshape([1, outputShape[1], outputShape[2]]);
-
-      // 5. التشغيل
-      _interpreter!.run(input, output);
-
-      // 6. قراءة النتائج
-      List<Rect> detectedBoxes = [];
-      double currentMax = 0.0;
-      int numAnchors = outputShape[2];
-      
-      for (int i = 0; i < numAnchors; i++) {
-         double maxScore = 0;
-         for (int c = 4; c < outputShape[1]; c++) {
-             if (output[0][c][i] > maxScore) maxScore = output[0][c][i];
-         }
-         
-         if (maxScore > currentMax) currentMax = maxScore;
-
-         if (maxScore > 0.15) {
-             double x = output[0][0][i];
-             double y = output[0][1][i];
-             double w = output[0][2][i];
-             double h = output[0][3][i];
-             
-             if (x > 1.0 || y > 1.0) { x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0; }
-             detectedBoxes.add(Rect.fromLTWH(x - w/2, y - h/2, w, h));
-         }
-      }
-
-      if (mounted) {
-        setState(() {
-          _boxes = detectedBoxes;
-          _maxConfidence = currentMax;
-        });
-      }
-
-    } catch (e) {
-      print('Inference error: $e');
-    } finally {
-      _isDetecting = false;
-    }
-  }
-
-  // دالة تحويل آمنة تدعم كل أنواع الكاميرات (3 planes أو 2 planes)
-  img.Image? _convertCameraImage(CameraImage image) {
-    try {
-      if (image.format.group == ImageFormatGroup.bgra8888) {
-        return img.Image.fromBytes(
-          width: image.width,
-          height: image.height,
-          bytes: image.planes[0].bytes.buffer,
-          order: img.ChannelOrder.bgra,
-        );
-      } else if (image.format.group == ImageFormatGroup.yuv420) {
-        final width = image.width;
-        final height = image.height;
-        final yPlane = image.planes[0];
-        final outImage = img.Image(width: width, height: height);
-
-        if (image.planes.length == 3) {
-          // النوع الأول: 3 planes
-          final uPlane = image.planes[1];
-          final vPlane = image.planes[2];
-          final yRowStride = yPlane.bytesPerRow;
-          final uvRowStride = uPlane.bytesPerRow;
-          final uvPixelStride = uPlane.bytesPerPixel ?? 1;
-
-          for (var h = 0; h < height; h++) {
-            for (var w = 0; w < width; w++) {
-              final uvIndex = (h ~/ 2) * uvRowStride + (w ~/ 2) * uvPixelStride;
-              final yIndex = h * yRowStride + w;
-
-              final y = yPlane.bytes[yIndex];
-              final u = uPlane.bytes[uvIndex] - 128;
-              final v = vPlane.bytes[uvIndex] - 128;
-
-              final r = (y + 1.402 * v).clamp(0, 255).toInt();
-              final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
-              final b = (y + 1.772 * u).clamp(0, 255).toInt();
-              outImage.setPixelRgb(w, h, r, g, b);
-            }
-          }
-        } else if (image.planes.length == 2) {
-          // النوع التاني: 2 planes (NV21 - شائع في أندرويد)
-          final uvPlane = image.planes[1];
-          final yRowStride = yPlane.bytesPerRow;
-          final uvRowStride = uvPlane.bytesPerRow;
-
-          for (var h = 0; h < height; h++) {
-            for (var w = 0; w < width; w++) {
-              final yIndex = h * yRowStride + w;
-              final uvIndex = (h ~/ 2) * uvRowStride + (w ~/ 2) * 2;
-
-              final y = yPlane.bytes[yIndex];
-              final v = uvPlane.bytes[uvIndex] - 128;
-              final u = uvPlane.bytes[uvIndex + 1] - 128;
-
-              final r = (y + 1.402 * v).clamp(0, 255).toInt();
-              final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
-              final b = (y + 1.772 * u).clamp(0, 255).toInt();
-              outImage.setPixelRgb(w, h, r, g, b);
-            }
-          }
-        }
-        return outImage;
-      }
-    } catch (e) {
-      print("Convert error: $e");
-    }
-    return null;
   }
 
   @override
   void dispose() {
     _controller.dispose();
-    _interpreter?.close();
     super.dispose();
   }
 
@@ -247,24 +68,15 @@ class _CameraScreenState extends State<CameraScreen> {
               ),
             ),
           ),
-          Positioned.fill(
-            child: CustomPaint(
-              painter: BoxPainter(_boxes),
-            ),
-          ),
           Positioned(
-            top: 50,
-            left: 10,
+            top: 100,
+            left: 20,
             child: Container(
               color: Colors.black54,
-              padding: const EdgeInsets.all(8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Boxes: ${_boxes.length}', style: const TextStyle(color: Colors.green, fontSize: 18, fontWeight: FontWeight.bold)),
-                  Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)),
-                  Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 12)),
-                ],
+              padding: const EdgeInsets.all(10),
+              child: const Text(
+                'Camera Works!',
+                style: TextStyle(color: Colors.green, fontSize: 24),
               ),
             ),
           ),
@@ -272,30 +84,4 @@ class _CameraScreenState extends State<CameraScreen> {
       ),
     );
   }
-}
-
-class BoxPainter extends CustomPainter {
-  final List<Rect> boxes;
-  BoxPainter(this.boxes);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = Colors.red
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.0;
-
-    for (var box in boxes) {
-      final rect = Rect.fromLTRB(
-        box.left * size.width,
-        box.top * size.height,
-        box.right * size.width,
-        box.bottom * size.height,
-      );
-      canvas.drawRect(rect, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(CustomPainter oldDelegate) => true;
 }

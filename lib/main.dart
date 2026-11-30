@@ -39,7 +39,6 @@ class _CameraScreenState extends State<CameraScreen> {
   List<Rect> _boxes = [];
   String _debugInfo = "Loading...";
   double _maxConfidence = 0.0;
-  String _colorDebug = "";
 
   @override
   void initState() {
@@ -84,6 +83,7 @@ class _CameraScreenState extends State<CameraScreen> {
         return;
       }
 
+      // لف الصورة عشان تبقى طولية زي اللعبة
       int sensorOrientation = widget.cameras[0].sensorOrientation;
       if (sensorOrientation == 90) {
         convertedImage = img.copyRotate(convertedImage, angle: 90);
@@ -93,38 +93,31 @@ class _CameraScreenState extends State<CameraScreen> {
 
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
 
-      var inputTensor = _interpreter!.getInputTensor(0);
-      var inputBuffer = inputTensor.data.buffer.asFloat32List();
-      
+      // مصفوفة مسطحة واحدة (NCHW + RGB)
+      var input = List<double>.filled(1 * 3 * 640 * 640, 0.0);
       int pixelIndex = 0;
-      double totalR = 0, totalG = 0, totalB = 0;
       
-      // استخدام BGR بدل RGB
       for (int c = 0; c < 3; c++) {
         for (int y = 0; y < 640; y++) {
           for (int x = 0; x < 640; x++) {
             var pixel = resizedImage.getPixel(x, y);
-            
-            // نجمع الألوان للمتوسط
-            if (c == 0) totalB += pixel.b;
-            if (c == 1) totalG += pixel.g;
-            if (c == 2) totalR += pixel.r;
-
-            // الترتيب B, G, R
-            if (c == 0) inputBuffer[pixelIndex++] = pixel.b / 255.0; // Blue
-            if (c == 1) inputBuffer[pixelIndex++] = pixel.g / 255.0; // Green
-            if (c == 2) inputBuffer[pixelIndex++] = pixel.r / 255.0; // Red
+            if (c == 0) input[pixelIndex++] = pixel.r / 255.0; // Red
+            if (c == 1) input[pixelIndex++] = pixel.g / 255.0; // Green
+            if (c == 2) input[pixelIndex++] = pixel.b / 255.0; // Blue
           }
         }
       }
 
-      // تشغيل الموديل
-      _interpreter!.invoke();
-
-      var outputTensor = _interpreter!.getOutputTensor(0);
-      var outputShape = outputTensor.shape;
-      var outputBuffer = outputTensor.data.buffer.asFloat32List();
+      var inputBuffer = input.reshape([1, 3, 640, 640]);
       
+      var outputShape = _interpreter!.getOutputTensor(0).shape;
+      var output = List<double>.filled(
+        1 * outputShape[1] * outputShape[2], 0.0
+      ).reshape([1, outputShape[1], outputShape[2]]);
+
+      // run() بدل invoke()
+      _interpreter!.run(inputBuffer, output);
+
       List<Rect> detectedBoxes = [];
       double currentMax = 0.0;
       int numAnchors = outputShape[2];
@@ -133,17 +126,18 @@ class _CameraScreenState extends State<CameraScreen> {
       for (int i = 0; i < numAnchors; i++) {
         double maxScore = 0;
         for (int c = 4; c < numChannels; c++) {
-          double score = outputBuffer[c * numAnchors + i];
+          double score = output[0][c][i];
           if (score > maxScore) maxScore = score;
         }
 
         if (maxScore > currentMax) currentMax = maxScore;
 
-        if (maxScore > 0.15) {
-          double x = outputBuffer[0 * numAnchors + i];
-          double y = outputBuffer[1 * numAnchors + i];
-          double w = outputBuffer[2 * numAnchors + i];
-          double h = outputBuffer[3 * numAnchors + i];
+        // 0.25 عشان نلقط أي حاجة
+        if (maxScore > 0.25) {
+          double x = output[0][0][i];
+          double y = output[0][1][i];
+          double w = output[0][2][i];
+          double h = output[0][3][i];
 
           if (x > 1.0 || y > 1.0) {
             x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0;
@@ -152,15 +146,10 @@ class _CameraScreenState extends State<CameraScreen> {
         }
       }
 
-      // حساب متوسط اللون لعرضه
-      int totalPixels = 640 * 640;
-      String colorText = "Avg C: (${(totalR/totalPixels).toInt()},${(totalG/totalPixels).toInt()},${(totalB/totalPixels).toInt()})";
-
       if (mounted) {
         setState(() {
           _boxes = detectedBoxes;
           _maxConfidence = currentMax;
-          _colorDebug = colorText;
         });
       }
 
@@ -277,7 +266,6 @@ class _CameraScreenState extends State<CameraScreen> {
                 children: [
                   Text('Boxes: ${_boxes.length}', style: const TextStyle(color: Colors.green, fontSize: 18, fontWeight: FontWeight.bold)),
                   Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)),
-                  Text(_colorDebug, style: const TextStyle(color: Colors.cyan, fontSize: 14)), // بنعرض متوسط اللون
                   Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 10)),
                 ],
               ),

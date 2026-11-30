@@ -38,7 +38,13 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _isDetecting = false;
   List<Rect> _boxes = [];
   String _debugInfo = "Loading...";
+  String _errorMsg = "";
   double _maxConfidence = 0.0;
+  int _frameCounter = 0;
+
+  // مصفوفات ثابتة بنخصصها مرة واحدة
+  late List<List<List<List<double>>>> _inputBuffer;
+  late List<List<List<double>>> _outputBuffer;
 
   @override
   void initState() {
@@ -51,12 +57,14 @@ class _CameraScreenState extends State<CameraScreen> {
     _controller = CameraController(widget.cameras[0], ResolutionPreset.medium);
     await _controller.initialize();
     if (mounted) setState(() {});
-    
+
     _controller.startImageStream((CameraImage image) {
-      if (!_isDetecting && _interpreter != null) {
-        _isDetecting = true;
-        _runInference(image);
-      }
+      _frameCounter++;
+      // نعالج كل 3 فريمات بس عشان منثقلش على المعالج
+      if (_frameCounter % 3 != 0) return;
+      if (_isDetecting || _interpreter == null) return;
+      _isDetecting = true;
+      _runInference(image);
     });
   }
 
@@ -65,6 +73,24 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       var inputShape = _interpreter!.getInputTensor(0).shape;
       var outputShape = _interpreter!.getOutputTensor(0).shape;
+
+      // تخصيص المصفوفات مرة واحدة بس
+      _inputBuffer = List.generate(
+        1,
+        (_) => List.generate(
+          3,
+          (_) => List.generate(640, (_) => List.filled(640, 0.0)),
+        ),
+      );
+
+      _outputBuffer = List.generate(
+        1,
+        (_) => List.generate(
+          outputShape[1],
+          (_) => List.filled(outputShape[2], 0.0),
+        ),
+      );
+
       if (mounted) {
         setState(() {
           _debugInfo = "In: $inputShape\nOut: $outputShape";
@@ -83,7 +109,6 @@ class _CameraScreenState extends State<CameraScreen> {
         return;
       }
 
-      // لف الصورة عشان تبقى طولية زي اللعبة
       int sensorOrientation = widget.cameras[0].sensorOrientation;
       if (sensorOrientation == 90) {
         convertedImage = img.copyRotate(convertedImage, angle: 90);
@@ -93,51 +118,37 @@ class _CameraScreenState extends State<CameraScreen> {
 
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
 
-      // مصفوفة مسطحة واحدة (NCHW + RGB)
-      var input = List<double>.filled(1 * 3 * 640 * 640, 0.0);
-      int pixelIndex = 0;
-      
-      for (int c = 0; c < 3; c++) {
-        for (int y = 0; y < 640; y++) {
-          for (int x = 0; x < 640; x++) {
-            var pixel = resizedImage.getPixel(x, y);
-            if (c == 0) input[pixelIndex++] = pixel.r / 255.0; // Red
-            if (c == 1) input[pixelIndex++] = pixel.g / 255.0; // Green
-            if (c == 2) input[pixelIndex++] = pixel.b / 255.0; // Blue
-          }
+      // نعيد استخدام نفس المصفوفة
+      for (int y = 0; y < 640; y++) {
+        for (int x = 0; x < 640; x++) {
+          var pixel = resizedImage.getPixel(x, y);
+          _inputBuffer[0][0][y][x] = pixel.r / 255.0;
+          _inputBuffer[0][1][y][x] = pixel.g / 255.0;
+          _inputBuffer[0][2][y][x] = pixel.b / 255.0;
         }
       }
 
-      var inputBuffer = input.reshape([1, 3, 640, 640]);
-      
-      var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var output = List<double>.filled(
-        1 * outputShape[1] * outputShape[2], 0.0
-      ).reshape([1, outputShape[1], outputShape[2]]);
-
-      // run() بدل invoke()
-      _interpreter!.run(inputBuffer, output);
+      _interpreter!.run(_inputBuffer, _outputBuffer);
 
       List<Rect> detectedBoxes = [];
       double currentMax = 0.0;
-      int numAnchors = outputShape[2];
-      int numChannels = outputShape[1];
+      int numAnchors = _outputBuffer[0][0].length;
+      int numChannels = _outputBuffer[0].length;
 
       for (int i = 0; i < numAnchors; i++) {
         double maxScore = 0;
         for (int c = 4; c < numChannels; c++) {
-          double score = output[0][c][i];
+          double score = _outputBuffer[0][c][i];
           if (score > maxScore) maxScore = score;
         }
 
         if (maxScore > currentMax) currentMax = maxScore;
 
-        // 0.25 عشان نلقط أي حاجة
         if (maxScore > 0.25) {
-          double x = output[0][0][i];
-          double y = output[0][1][i];
-          double w = output[0][2][i];
-          double h = output[0][3][i];
+          double x = _outputBuffer[0][0][i];
+          double y = _outputBuffer[0][1][i];
+          double w = _outputBuffer[0][2][i];
+          double h = _outputBuffer[0][3][i];
 
           if (x > 1.0 || y > 1.0) {
             x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0;
@@ -150,11 +161,16 @@ class _CameraScreenState extends State<CameraScreen> {
         setState(() {
           _boxes = detectedBoxes;
           _maxConfidence = currentMax;
+          _errorMsg = "";
         });
       }
 
     } catch (e) {
-      print('Inference error: $e');
+      if (mounted) {
+        setState(() {
+          _errorMsg = e.toString().length > 80 ? e.toString().substring(0, 80) : e.toString();
+        });
+      }
     } finally {
       _isDetecting = false;
     }
@@ -236,7 +252,7 @@ class _CameraScreenState extends State<CameraScreen> {
     if (!_controller.value.isInitialized) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    
+
     return Scaffold(
       body: Stack(
         children: [
@@ -267,6 +283,8 @@ class _CameraScreenState extends State<CameraScreen> {
                   Text('Boxes: ${_boxes.length}', style: const TextStyle(color: Colors.green, fontSize: 18, fontWeight: FontWeight.bold)),
                   Text('Max Conf: ${_maxConfidence.toStringAsFixed(2)}', style: const TextStyle(color: Colors.yellow, fontSize: 16)),
                   Text(_debugInfo, style: const TextStyle(color: Colors.white, fontSize: 10)),
+                  if (_errorMsg.isNotEmpty)
+                    Text('Err: $_errorMsg', style: const TextStyle(color: Colors.red, fontSize: 10)),
                 ],
               ),
             ),

@@ -1,5 +1,4 @@
 import 'dart:typed_data';
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image/image.dart' as img;
@@ -22,7 +21,6 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-// فئة مساعدة للمربعات
 class Detection {
   final Rect box;
   final double score;
@@ -45,8 +43,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _loadModel() async {
     try {
-      _interpreter =
-          await Interpreter.fromAsset('assets/models/best_int8.tflite');
+      _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       setState(() => _status = "الموديل جاهز ✅\nاختر صورة كلاش رويال");
     } catch (e) {
       setState(() => _status = "خطأ في الموديل: $e");
@@ -59,8 +56,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     try {
       final picker = ImagePicker();
-      final XFile? file =
-          await picker.pickImage(source: ImageSource.gallery);
+      final XFile? file = await picker.pickImage(source: ImageSource.gallery);
       if (file == null) {
         setState(() => _busy = false);
         return;
@@ -82,35 +78,35 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() => _status = "جاري المعالجة...");
       await Future.delayed(const Duration(milliseconds: 50));
 
-      // 1. تصغير لـ 640x640 (stretch زي التدريب)
+      // 1. تصغير الصورة لـ 640x640
       final resized = img.copyResize(original, width: 640, height: 640);
-
-      // 2. قراءة البكسلات كبلوك واحد (سريع)
+      
+      // 2. قراءة البكسلات كبلوك واحد
       final rawBytes = resized.getBytes(order: img.ChannelOrder.rgb);
 
-      // 3. تجهيز NCHW float32
-      final input = List<double>.filled(3 * 640 * 640, 0.0);
+      // 3. الكتابة المباشرة في ذاكرة الموديل (بدون reshape)
+      final inputTensor = _interpreter!.getInputTensor(0);
+      final inputBuffer = inputTensor.data.buffer.asFloat32List();
       const planeSize = 640 * 640;
+
+      // الترتيب NCHW (Channel, Height, Width)
       for (int i = 0; i < planeSize; i++) {
-        input[i] = rawBytes[i * 3] / 255.0;
-        input[planeSize + i] = rawBytes[i * 3 + 1] / 255.0;
-        input[2 * planeSize + i] = rawBytes[i * 3 + 2] / 255.0;
+        inputBuffer[i] = rawBytes[i * 3] / 255.0;                // R
+        inputBuffer[planeSize + i] = rawBytes[i * 3 + 1] / 255.0; // G
+        inputBuffer[2 * planeSize + i] = rawBytes[i * 3 + 2] / 255.0; // B
       }
-      final inputBuf = input.reshape([1, 3, 640, 640]);
 
-      // 4. المخرجات
-      final outShape = _interpreter!.getOutputTensor(0).shape;
-      final outBuf = List<double>.filled(
-        outShape[1] * outShape[2],
-        0.0,
-      ).reshape([1, outShape[1], outShape[2]]);
+      // 4. التشغيل
+      _interpreter!.invoke();
 
-      _interpreter!.run(inputBuf, outBuf);
+      // 5. قراءة النتائج من ذاكرة الموديل مباشرة
+      final outputTensor = _interpreter!.getOutputTensor(0);
+      final outputBuffer = outputTensor.data.buffer.asFloat32List();
+      final outShape = outputTensor.shape;
 
-      // 5. استخراج المربعات
       final numAnchors = outShape[2];
       final numChannels = outShape[1];
-      const threshold = 0.30;
+      const threshold = 0.25;
       final List<Detection> detections = [];
       double maxScore = 0.0;
 
@@ -118,7 +114,7 @@ class _HomeScreenState extends State<HomeScreen> {
         double bestScore = 0;
         int bestClass = -1;
         for (int c = 4; c < numChannels; c++) {
-          final s = outBuf[0][c][i];
+          final s = outputBuffer[c * numAnchors + i];
           if (s > bestScore) {
             bestScore = s;
             bestClass = c - 4;
@@ -127,17 +123,13 @@ class _HomeScreenState extends State<HomeScreen> {
         if (bestScore > maxScore) maxScore = bestScore;
         if (bestScore <= threshold) continue;
 
-        double x = outBuf[0][0][i];
-        double y = outBuf[0][1][i];
-        double w = outBuf[0][2][i];
-        double h = outBuf[0][3][i];
+        double x = outputBuffer[0 * numAnchors + i];
+        double y = outputBuffer[1 * numAnchors + i];
+        double w = outputBuffer[2 * numAnchors + i];
+        double h = outputBuffer[3 * numAnchors + i];
 
-        // تحويل من بكسل لنسبة لو لزم
         if (x > 1.5 || y > 1.5 || w > 1.5 || h > 1.5) {
-          x /= 640.0;
-          y /= 640.0;
-          w /= 640.0;
-          h /= 640.0;
+          x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0;
         }
 
         final left = (x - w / 2).clamp(0.0, 1.0);
@@ -152,7 +144,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ));
       }
 
-      // 6. NMS - فلترة المربعات المتداخلة
+      // 6. NMS (فلترة المربعات المتداخلة)
       detections.sort((a, b) => b.score.compareTo(a.score));
       final kept = <Detection>[];
       for (final d in detections) {
@@ -176,10 +168,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
         img.drawRect(
           drawImage,
-          x1: x1,
-          y1: y1,
-          x2: x2,
-          y2: y2,
+          x1: x1, y1: y1, x2: x2, y2: y2,
           color: img.ColorRgb8(255, 0, 0),
           thickness: 4,
         );
@@ -187,13 +176,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
       setState(() {
         _resultImage = drawImage;
-        _stats =
-            "Detections: ${kept.length} | Max: ${maxScore.toStringAsFixed(2)}";
-        _status = kept.isEmpty
-            ? "خلصنا - الموديل ملقاش وحدات ⚠️"
-            : "خلصنا ✅ (${kept.length} وحدة)";
+        _stats = "Detections: ${kept.length} | Max: ${maxScore.toStringAsFixed(2)}";
+        _status = kept.isEmpty ? "خلصنا - الموديل ملقاش وحدات ⚠️" : "خلصنا ✅ (${kept.length} وحدة)";
         _busy = false;
       });
+
     } catch (e) {
       setState(() {
         _status = "خطأ: $e";
@@ -202,13 +189,11 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // IoU = Intersection over Union
   double _iou(Rect a, Rect b) {
     final intersect = a.intersect(b);
     if (intersect.width <= 0 || intersect.height <= 0) return 0.0;
     final interArea = intersect.width * intersect.height;
-    final unionArea =
-        a.width * a.height + b.width * b.height - interArea;
+    final unionArea = a.width * a.height + b.width * b.height - interArea;
     if (unionArea <= 0) return 0.0;
     return interArea / unionArea;
   }
@@ -221,37 +206,19 @@ class _HomeScreenState extends State<HomeScreen> {
         padding: const EdgeInsets.all(12),
         child: Column(
           children: [
-            Text(
-              _status,
-              textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
+            Text(_status, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             const SizedBox(height: 12),
             ElevatedButton.icon(
-              onPressed:
-                  _interpreter == null || _busy ? null : _pickAndDetect,
+              onPressed: _interpreter == null || _busy ? null : _pickAndDetect,
               icon: const Icon(Icons.image),
               label: Text(_busy ? 'جاري المعالجة...' : 'اختر صورة'),
             ),
             const SizedBox(height: 12),
             if (_stats.isNotEmpty)
-              Text(
-                _stats,
-                style: const TextStyle(
-                  fontSize: 15,
-                  color: Colors.green,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
+              Text(_stats, style: const TextStyle(fontSize: 15, color: Colors.green, fontWeight: FontWeight.bold)),
             const SizedBox(height: 12),
             if (_resultImage != null)
-              Image.memory(
-                Uint8List.fromList(img.encodeJpg(_resultImage!)),
-                fit: BoxFit.contain,
-              ),
+              Image.memory(Uint8List.fromList(img.encodeJpg(_resultImage!)), fit: BoxFit.contain),
           ],
         ),
       ),

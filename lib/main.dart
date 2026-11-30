@@ -1,5 +1,4 @@
 import 'dart:math';
-import 'dart:typed_data';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
@@ -65,11 +64,9 @@ class _CameraScreenState extends State<CameraScreen> {
       _interpreter = await Interpreter.fromAsset('assets/models/best_int8.tflite');
       var inputShape = _interpreter!.getInputTensor(0).shape;
       var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var inType = _interpreter!.getInputTensor(0).type;
-      var outType = _interpreter!.getOutputTensor(0).type;
       if (mounted) {
         setState(() {
-          _debugInfo = "In: $inputShape ($inType)\nOut: $outputShape ($outType)";
+          _debugInfo = "In: $inputShape\nOut: $outputShape";
         });
       }
     } catch (e) {
@@ -79,46 +76,49 @@ class _CameraScreenState extends State<CameraScreen> {
 
   Future<void> _runInference(CameraImage image) async {
     try {
-      img.Image? convertedImage;
-      if (image.format.group == ImageFormatGroup.yuv420) {
-        convertedImage = _convertYUV420ToImage(image);
-      } else if (image.format.group == ImageFormatGroup.bgra8888) {
-        convertedImage = _convertBGRA8888ToImage(image);
-      }
-
+      // 1. تحويل الكاميرا لصورة
+      img.Image? convertedImage = _convertCameraImage(image);
       if (convertedImage == null) {
         _isDetecting = false;
         return;
       }
 
+      // 2. تصغير الصورة لـ 640x640
       var resizedImage = img.copyResize(convertedImage, width: 640, height: 640);
       
-      // تجهيز الانبوت بالشكل [1, 3, 640, 640] بالترتيب الصح RGB
-      var input = Float32List(1 * 3 * 640 * 640);
-      int pixelIndex = 0;
-      
-      for (int c = 0; c < 3; c++) {
-        for (int y = 0; y < 640; y++) {
-          for (int x = 0; x < 640; x++) {
-            var pixel = resizedImage.getPixel(x, y);
-            if (c == 0) input[pixelIndex++] = pixel.r / 255.0; // Red
-            if (c == 1) input[pixelIndex++] = pixel.g / 255.0; // Green
-            if (c == 2) input[pixelIndex++] = pixel.b / 255.0; // Blue
-          }
+      // 3. تجهيز المصفوفة (باستخدام List عادي آمن للمكتبة)
+      var input = List.generate(
+        1,
+        (i) => List.generate(
+          3,
+          (j) => List.generate(
+            640,
+            (k) => List.filled(640, 0.0),
+          ),
+        ),
+      );
+
+      for (int y = 0; y < 640; y++) {
+        for (int x = 0; x < 640; x++) {
+          var pixel = resizedImage.getPixel(x, y);
+          input[0][0][y][x] = pixel.r / 255.0; // R
+          input[0][1][y][x] = pixel.g / 255.0; // G
+          input[0][2][y][x] = pixel.b / 255.0; // B
         }
       }
 
-      var inputBuffer = input.reshape([1, 3, 640, 640]);
-
+      // 4. تجهيز المخرجات
       var outputShape = _interpreter!.getOutputTensor(0).shape;
-      var output = List.filled(1 * 137 * 8400, 0.0).reshape([1, 137, 8400]);
+      var output = List.filled(1 * outputShape[1] * outputShape[2], 0.0).reshape([1, outputShape[1], outputShape[2]]);
 
-      _interpreter!.run(inputBuffer, output);
+      // 5. التشغيل
+      _interpreter!.run(input, output);
 
+      // 6. قراءة النتائج
       List<Rect> detectedBoxes = [];
       double currentMax = 0.0;
-      
       int numAnchors = outputShape[2];
+      
       for (int i = 0; i < numAnchors; i++) {
          double maxScore = 0;
          for (int c = 4; c < outputShape[1]; c++) {
@@ -134,7 +134,6 @@ class _CameraScreenState extends State<CameraScreen> {
              double h = output[0][3][i];
              
              if (x > 1.0 || y > 1.0) { x /= 640.0; y /= 640.0; w /= 640.0; h /= 640.0; }
-             
              detectedBoxes.add(Rect.fromLTWH(x - w/2, y - h/2, w, h));
          }
       }
@@ -153,52 +152,73 @@ class _CameraScreenState extends State<CameraScreen> {
     }
   }
 
-  // التحويل الصح من YUV لـ RGB مع مراعاة أبعاد الكاميرا
-  img.Image _convertYUV420ToImage(CameraImage cameraImage) {
-    final width = cameraImage.width;
-    final height = cameraImage.height;
-    
-    final yPlane = cameraImage.planes[0];
-    final uPlane = cameraImage.planes[1];
-    final vPlane = cameraImage.planes[2];
+  // دالة تحويل آمنة تدعم كل أنواع الكاميرات (3 planes أو 2 planes)
+  img.Image? _convertCameraImage(CameraImage image) {
+    try {
+      if (image.format.group == ImageFormatGroup.bgra8888) {
+        return img.Image.fromBytes(
+          width: image.width,
+          height: image.height,
+          bytes: image.planes[0].bytes.buffer,
+          order: img.ChannelOrder.bgra,
+        );
+      } else if (image.format.group == ImageFormatGroup.yuv420) {
+        final width = image.width;
+        final height = image.height;
+        final yPlane = image.planes[0];
+        final outImage = img.Image(width: width, height: height);
 
-    final yRowStride = yPlane.bytesPerRow;
-    final yPixelStride = yPlane.bytesPerPixel ?? 1;
-    final uvRowStride = uPlane.bytesPerRow;
-    final uvPixelStride = uPlane.bytesPerPixel ?? 1;
+        if (image.planes.length == 3) {
+          // النوع الأول: 3 planes
+          final uPlane = image.planes[1];
+          final vPlane = image.planes[2];
+          final yRowStride = yPlane.bytesPerRow;
+          final uvRowStride = uPlane.bytesPerRow;
+          final uvPixelStride = uPlane.bytesPerPixel ?? 1;
 
-    final image = img.Image(width: width, height: height);
+          for (var h = 0; h < height; h++) {
+            for (var w = 0; w < width; w++) {
+              final uvIndex = (h ~/ 2) * uvRowStride + (w ~/ 2) * uvPixelStride;
+              final yIndex = h * yRowStride + w;
 
-    for (var h = 0; h < height; h++) {
-      for (var w = 0; w < width; w++) {
-        final yIndex = h * yRowStride + w * yPixelStride;
-        
-        // السر هنا: الـ U والـ V بتبقى نص الدقة، عشان كده بنقسم على 2
-        final uvRow = h ~/ 2;
-        final uvCol = w ~/ 2;
-        final uvIndex = uvRow * uvRowStride + uvCol * uvPixelStride;
+              final y = yPlane.bytes[yIndex];
+              final u = uPlane.bytes[uvIndex] - 128;
+              final v = vPlane.bytes[uvIndex] - 128;
 
-        final y = yPlane.bytes[yIndex];
-        final u = uPlane.bytes[uvIndex] - 128;
-        final v = vPlane.bytes[uvIndex] - 128;
+              final r = (y + 1.402 * v).clamp(0, 255).toInt();
+              final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
+              final b = (y + 1.772 * u).clamp(0, 255).toInt();
+              outImage.setPixelRgb(w, h, r, g, b);
+            }
+          }
+        } else if (image.planes.length == 2) {
+          // النوع التاني: 2 planes (NV21 - شائع في أندرويد)
+          final uvPlane = image.planes[1];
+          final yRowStride = yPlane.bytesPerRow;
+          final uvRowStride = uvPlane.bytesPerRow;
 
-        final r = (y + 1.402 * v).clamp(0, 255).toInt();
-        final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
-        final b = (y + 1.772 * u).clamp(0, 255).toInt();
-        
-        image.setPixelRgb(w, h, r, g, b);
+          for (var h = 0; h < height; h++) {
+            for (var w = 0; w < width; w++) {
+              final yIndex = h * yRowStride + w;
+              final uvIndex = (h ~/ 2) * uvRowStride + (w ~/ 2) * 2;
+
+              final y = yPlane.bytes[yIndex];
+              final v = uvPlane.bytes[uvIndex] - 128;
+              final u = uvPlane.bytes[uvIndex + 1] - 128;
+
+              final r = (y + 1.402 * v).clamp(0, 255).toInt();
+              final g = (y - 0.344136 * u - 0.714136 * v).clamp(0, 255).toInt();
+              final b = (y + 1.772 * u).clamp(0, 255).toInt();
+              outImage.setPixelRgb(w, h, r, g, b);
+            }
+          }
+        }
+        return outImage;
       }
+    } catch (e) {
+      print("Convert error: $e");
     }
-    return image;
-  }
-
-  img.Image _convertBGRA8888ToImage(CameraImage cameraImage) {
-    return img.Image.fromBytes(
-      width: cameraImage.width,
-      height: cameraImage.height,
-      bytes: cameraImage.planes[0].bytes.buffer,
-      order: img.ChannelOrder.bgra,
-    );
+    return null;
   }
 
   @override
